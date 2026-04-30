@@ -20,12 +20,6 @@ GuardForge is a production-minded auth foundation with:
 - `POST /v1/auth/email/verify`
 - `POST /v1/auth/session`
 - `GET /v1/me` (current authenticated user via session cookie)
-- `POST /v1/projects` (create project)
-- `GET /v1/projects` (list your projects)
-- `POST /v1/projects/clients/issue` (issue `clientId` + one-time `clientSecret`)
-- `POST /v1/projects/clients/rotate` (rotate secret)
-- `POST /v1/projects/clients/revoke` (revoke credentials)
-- `POST /v1/projects/clients/list` (list client IDs + hints)
 
 ## Environment
 

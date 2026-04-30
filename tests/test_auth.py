@@ -60,23 +60,5 @@ class AuthTests(unittest.TestCase):
         self.assertIn('gf_csrf=', header)
         self.assertIn('SameSite=Lax', header)
 
-
-    def test_project_client_issue_rotate_revoke(self):
-        uid = 'u_owner'
-        with server.db() as c:
-            c.execute('INSERT INTO users VALUES (?,?,?,?,?,?,?,?)', (uid, 'owner@example.com', 1, 'Owner', None, server.hash_password('x'), server.now(), server.now()))
-        pid = server.create_project(uid, 'AppOne')
-        cid, sec, hint = server.issue_client_credentials(pid)
-        self.assertTrue(cid.startswith('gf_cli_'))
-        self.assertTrue(sec.startswith('gf_sec_'))
-        self.assertEqual(hint, sec[-6:])
-        new_sec, new_hint = server.rotate_client_secret(pid, cid)
-        self.assertNotEqual(sec, new_sec)
-        self.assertEqual(new_hint, new_sec[-6:])
-        server.revoke_client(pid, cid)
-        clients = server.list_project_clients(pid)
-        self.assertEqual(len(clients), 1)
-        self.assertIsNotNone(clients[0]['revokedAt'])
-
 if __name__ == '__main__':
     unittest.main()

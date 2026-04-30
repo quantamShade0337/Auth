@@ -101,13 +101,6 @@ def init_db():
             UNIQUE(scope_key, bucket))""")
         c.execute("""CREATE TABLE IF NOT EXISTS login_failures (
             key TEXT PRIMARY KEY, failures INTEGER NOT NULL, locked_until INTEGER NOT NULL, updated_at INTEGER NOT NULL)""")
-        c.execute("""CREATE TABLE IF NOT EXISTS projects (
-            id TEXT PRIMARY KEY, owner_user_id TEXT NOT NULL, name TEXT NOT NULL,
-            created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL)""")
-        c.execute("""CREATE TABLE IF NOT EXISTS api_clients (
-            id TEXT PRIMARY KEY, project_id TEXT NOT NULL, client_id TEXT UNIQUE NOT NULL,
-            client_secret_hash TEXT NOT NULL, secret_hint TEXT, revoked_at INTEGER,
-            created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL)""")
 
 
 def set_security_headers(h):
@@ -345,45 +338,6 @@ def link_or_create_user(identity):
         return uid, None
 
 
-
-
-def require_session_user(handler):
-    user = get_user_by_session(parse_session_cookie(handler.headers))
-    return user
-
-def create_project(owner_user_id, name):
-    pid = "prj_" + secrets.token_hex(8)
-    with db() as c:
-        c.execute("INSERT INTO projects VALUES (?,?,?,?,?)", (pid, owner_user_id, name, now(), now()))
-    return pid
-
-def issue_client_credentials(project_id):
-    client_id = "gf_cli_" + secrets.token_urlsafe(18)
-    client_secret = "gf_sec_" + secrets.token_urlsafe(36)
-    hint = client_secret[-6:]
-    with db() as c:
-        c.execute("INSERT INTO api_clients VALUES (?,?,?,?,?,?,?,?)", (
-            secrets.token_hex(8), project_id, client_id, sha256(client_secret), hint, None, now(), now()
-        ))
-    return client_id, client_secret, hint
-
-def rotate_client_secret(project_id, client_id):
-    new_secret = "gf_sec_" + secrets.token_urlsafe(36)
-    hint = new_secret[-6:]
-    with db() as c:
-        c.execute("UPDATE api_clients SET client_secret_hash=?, secret_hint=?, updated_at=? WHERE project_id=? AND client_id=? AND revoked_at IS NULL",
-                  (sha256(new_secret), hint, now(), project_id, client_id))
-    return new_secret, hint
-
-def revoke_client(project_id, client_id):
-    with db() as c:
-        c.execute("UPDATE api_clients SET revoked_at=?, updated_at=? WHERE project_id=? AND client_id=?", (now(), now(), project_id, client_id))
-
-def list_project_clients(project_id):
-    with db() as c:
-        rows = c.execute("SELECT client_id, secret_hint, revoked_at, created_at FROM api_clients WHERE project_id=?", (project_id,)).fetchall()
-    return [{"clientId":r[0],"secretHint":r[1],"revokedAt":r[2],"createdAt":r[3]} for r in rows]
-
 class H(BaseHTTPRequestHandler):
     def do_GET(self):
         p = urllib.parse.urlparse(self.path); q = urllib.parse.parse_qs(p.query)
@@ -398,12 +352,6 @@ class H(BaseHTTPRequestHandler):
         if p.path == "/v1/me":
             u = get_user_by_session(parse_session_cookie(self.headers))
             return json_response(self,200,{"user":u}) if u else json_response(self,401,{"error":"Session expired"})
-        if p.path == "/v1/projects":
-            u = require_session_user(self)
-            if not u: return json_response(self,401,{"error":"Unauthorized"})
-            with db() as c:
-                rows = c.execute("SELECT id,name,created_at FROM projects WHERE owner_user_id=?", (u['id'],)).fetchall()
-            return json_response(self,200,{"projects":[{"id":r[0],"name":r[1],"createdAt":r[2]} for r in rows]})
         if p.path in ["/auth/google","/auth/github"]:
             provider = p.path.split("/")[-1]
             return self.oauth_start(provider, q.get("redirectTo", ["/dashboard"])[0])
@@ -423,16 +371,6 @@ class H(BaseHTTPRequestHandler):
         if p.path == "/v1/auth/session":
             u = get_user_by_session(payload.get("sessionToken"));
             return json_response(self,200,{"valid":bool(u),"user":u})
-        if p.path == "/v1/projects":
-            return self.create_project_api(payload)
-        if p.path == "/v1/projects/clients/issue":
-            return self.issue_client_api(payload)
-        if p.path == "/v1/projects/clients/rotate":
-            return self.rotate_client_api(payload)
-        if p.path == "/v1/projects/clients/revoke":
-            return self.revoke_client_api(payload)
-        if p.path == "/v1/projects/clients/list":
-            return self.list_clients_api(payload)
         self.send_error(404)
 
     def redirect(self, location, cookie=None):
@@ -535,50 +473,6 @@ class H(BaseHTTPRequestHandler):
                 c.execute("INSERT INTO users VALUES (?,?,?,?,?,?,?,?)", (uid,email,1,email.split('@')[0],None,hash_password(secrets.token_urlsafe(20)),now(),now()))
                 c.execute("INSERT INTO accounts VALUES (?,?,?,?,?,?,?,?,?,?)", (secrets.token_hex(8),uid,"email",email,email,None,None,None,now(),now()))
         token=create_session(uid,self.headers.get("User-Agent"),self.client_address[0]); self.redirect("/dashboard", session_cookie(token))
-
-
-    def create_project_api(self, payload):
-        u=require_session_user(self)
-        if not u: return json_response(self,401,{"error":"Unauthorized"})
-        name=(payload.get("name") or "My Project").strip()
-        pid=create_project(u["id"], name)
-        return json_response(self,200,{"projectId":pid,"name":name})
-
-    def _assert_project_owner(self, user_id, project_id):
-        with db() as c:
-            row=c.execute("SELECT id FROM projects WHERE id=? AND owner_user_id=?", (project_id, user_id)).fetchone()
-        return bool(row)
-
-    def issue_client_api(self, payload):
-        u=require_session_user(self)
-        if not u: return json_response(self,401,{"error":"Unauthorized"})
-        project_id=payload.get("projectId")
-        if not self._assert_project_owner(u["id"], project_id): return json_response(self,403,{"error":"Forbidden"})
-        cid, secret, hint = issue_client_credentials(project_id)
-        return json_response(self,200,{"clientId":cid,"clientSecret":secret,"secretHint":hint,"warning":"Secret shown once. Store now."})
-
-    def rotate_client_api(self, payload):
-        u=require_session_user(self)
-        if not u: return json_response(self,401,{"error":"Unauthorized"})
-        project_id=payload.get("projectId"); client_id=payload.get("clientId")
-        if not self._assert_project_owner(u["id"], project_id): return json_response(self,403,{"error":"Forbidden"})
-        secret, hint = rotate_client_secret(project_id, client_id)
-        return json_response(self,200,{"clientId":client_id,"clientSecret":secret,"secretHint":hint,"warning":"Secret rotated; old secret invalid."})
-
-    def revoke_client_api(self, payload):
-        u=require_session_user(self)
-        if not u: return json_response(self,401,{"error":"Unauthorized"})
-        project_id=payload.get("projectId"); client_id=payload.get("clientId")
-        if not self._assert_project_owner(u["id"], project_id): return json_response(self,403,{"error":"Forbidden"})
-        revoke_client(project_id, client_id)
-        return json_response(self,200,{"ok":True})
-
-    def list_clients_api(self, payload):
-        u=require_session_user(self)
-        if not u: return json_response(self,401,{"error":"Unauthorized"})
-        project_id=payload.get("projectId")
-        if not self._assert_project_owner(u["id"], project_id): return json_response(self,403,{"error":"Forbidden"})
-        return json_response(self,200,{"clients":list_project_clients(project_id)})
 
     def logout(self):
         destroy_session(parse_session_cookie(self.headers)); self.redirect("/login", clear_session_cookie())
